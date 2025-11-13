@@ -929,3 +929,385 @@ model = Transformer(...)
 **Ключевое отличие:** В пакетном режиме в Pipeline 4 передается список промтов, а не один промт.
 
 ---
+
+## Pipeline 4: Генерация токенов
+
+**Назначение:** Ядро системы - автореgressивная генерация токенов с использованием модели Transformer.
+
+**Входные данные:** Токенизированные промты + параметры генерации
+
+**Выходные данные:** Сгенерированные токены (ответы модели)
+
+**Код:** `inference/generate.py:30-78`
+
+### ASCII схема пайплайна
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                   TOKEN GENERATION PIPELINE                     │
+│                   (Autoregressive Decoding)                     │
+└─────────────────────────────────────────────────────────────────┘
+
+Вход:
+  ├── model: Transformer модель (671B параметров, 37B активных)
+  ├── prompt_tokens: [[1, 234, 567, ...], [...]] (batch промтов)
+  ├── max_new_tokens: 200 (макс. токенов для генерации)
+  ├── eos_id: tokenizer.eos_token_id (токен остановки)
+  └── temperature: 0.7 (контроль случайности)
+
+   ↓
+
+[1] Вычисление длин промтов и общей длины
+   ├── prompt_lens = [len(t) for t in prompt_tokens]
+   │   → [15, 20, 18, ...]  # Длина каждого промта
+   │
+   ├── max(prompt_lens) <= model.max_seq_len ?
+   │   └── Проверка: промты не превышают лимит контекста (128K)
+   │
+   └── total_len = min(model.max_seq_len, max_new_tokens + max(prompt_lens))
+       → Финальная длина = промт + генерируемые токены
+
+   ↓
+
+[2] Инициализация batch матрицы токенов
+   ├── tokens = torch.full((batch_size, total_len), -1, device="cuda")
+   │   → Матрица заполнена -1 (padding)
+   │
+   ├── Копирование промтов в начало каждой строки:
+   │   for i, t in enumerate(prompt_tokens):
+   │       tokens[i, :len(t)] = torch.tensor(t)
+   │
+   └── Пример (упрощенно):
+       tokens = [
+           [1, 234, 567, -1, -1, -1, ...],  # Промт 1 (3 токена) + padding
+           [1, 890, 123, 456, -1, -1, ...], # Промт 2 (4 токена) + padding
+           [1, 789, -1, -1, -1, -1, ...]    # Промт 3 (2 токена) + padding
+       ]
+
+   ↓
+
+[3] Инициализация состояния генерации
+   ├── prev_pos = 0  # Позиция предыдущего токена
+   ├── finished = [False, False, False, ...]  # Завершилась ли генерация для каждой строки
+   └── prompt_mask = tokens != -1  # Маска: True где есть промт, False где padding
+
+   ↓
+
+[4] НАЧАЛО АВТОРЕGRESSИВНОГО ЦИКЛА
+    for cur_pos in range(min(prompt_lens), total_len):
+   │
+   ├─┐ cur_pos указывает на текущую позицию для генерации
+   │ │
+   │ ↓
+   │
+   │ [4.1] Forward pass модели
+   │ ├── logits = model.forward(tokens[:, prev_pos:cur_pos], prev_pos)
+   │ │
+   │ │   Вход в модель:
+   │ │   ├── tokens[:, prev_pos:cur_pos] - токены от предыдущей позиции до текущей
+   │ │   └── prev_pos - указывает позицию для attention cache (KV cache)
+   │ │
+   │ │   Внутри model.forward():
+   │ │   ┌───────────────────────────────────────────────┐
+   │ │   │ [Проход через 61 Transformer слой]            │
+   │ │   │                                               │
+   │ │   │ Для каждого слоя:                             │
+   │ │   │   ├── Multi-head Latent Attention (MLA)       │
+   │ │   │   │   └── Использует KV cache для эффективности│
+   │ │   │   │                                           │
+   │ │   │   ├── Mixture of Experts (MoE)                │
+   │ │   │   │   ├── Роутинг к 8 из 256 экспертов       │
+   │ │   │   │   └── 37B активных из 671B параметров    │
+   │ │   │   │                                           │
+   │ │   │   └── Normalization & Residual connections   │
+   │ │   │                                               │
+   │ │   │ Выход: логиты для следующего токена           │
+   │ │   │   shape: (batch_size, vocab_size)            │
+   │ │   │   → вероятности для 102400 токенов           │
+   │ │   └───────────────────────────────────────────────┘
+   │ │
+   │ └── logits = [[0.2, -1.5, 0.8, ...],  # Логиты для batch строки 1
+   │              [0.5, -0.3, 1.2, ...],  # Логиты для batch строки 2
+   │              ...]
+   │
+   │ ↓
+   │
+   │ [4.2] Семплирование следующего токена
+   │ │
+   │ ├── if temperature > 0:
+   │ │   └── next_token = sample(logits, temperature)
+   │ │       │
+   │ │       │ Внутри sample():
+   │ │       ├── logits = logits / temperature  # Масштабирование
+   │ │       │   → temperature ↑ = более случайно
+   │ │       │   → temperature ↓ = более детерминировано
+   │ │       │
+   │ │       ├── probs = torch.softmax(logits, dim=-1)  # Вероятности
+   │ │       │
+   │ │       └── return probs.div_(...).argmax(...)  # Gumbel sampling
+   │ │
+   │ └── else (temperature == 0):
+   │     └── next_token = logits.argmax(dim=-1)  # Жадный выбор
+   │         → Всегда выбирается наиболее вероятный токен
+   │
+   │ next_token = [234, 567, 890, ...]  # По одному токену для каждой строки batch
+   │
+   │ ↓
+   │
+   │ [4.3] Обработка prompt mask (не перезаписываем промт!)
+   │ └── next_token = where(prompt_mask[:, cur_pos], tokens[:, cur_pos], next_token)
+   │     → Если cur_pos внутри промта: используем токен из промта
+   │     → Иначе: используем сгенерированный токен
+   │
+   │ ↓
+   │
+   │ [4.4] Сохранение токена в матрицу
+   │ └── tokens[:, cur_pos] = next_token
+   │
+   │ ↓
+   │
+   │ [4.5] Проверка условий остановки
+   │ ├── finished |= (next_token == eos_id) & (~prompt_mask[:, cur_pos])
+   │ │   → Отмечаем строки, где сгенерирован EOS токен (но не внутри промта)
+   │ │
+   │ ├── prev_pos = cur_pos  # Обновление для следующей итерации
+   │ │
+   │ └── if finished.all():
+   │         break  # Все строки завершили генерацию
+   │
+   └─┘ КОНЕЦ ИТЕРАЦИИ (переход к следующему cur_pos)
+
+   ↓
+
+[5] КОНЕЦ АВТОРЕGRESSИВНОГО ЦИКЛА
+
+   ↓
+
+[6] Извлечение и обрезка completion tokens
+   ├── completion_tokens = []
+   │
+   └── for i, toks in enumerate(tokens.tolist()):
+           ├── toks = toks[prompt_lens[i]:prompt_lens[i]+max_new_tokens]
+           │   → Извлечение только сгенерированной части (без промта)
+           │
+           ├── if eos_id in toks:
+           │       toks = toks[:toks.index(eos_id)]
+           │   → Обрезка до EOS токена (если есть)
+           │
+           └── completion_tokens.append(toks)
+
+   Пример результата:
+   completion_tokens = [
+       [234, 567, 890, 123],           # Ответ на промт 1
+       [345, 678, 901, 234, 567],      # Ответ на промт 2
+       [456, 789, 012]                 # Ответ на промт 3
+   ]
+
+   ↓
+
+Выход: completion_tokens (список списков token IDs)
+```
+
+### Детальное описание ключевых компонентов
+
+#### 1. Инициализация tokens матрицы
+
+**Код:** `inference/generate.py:51-59`
+
+```python
+prompt_lens = [len(t) for t in prompt_tokens]
+total_len = min(model.max_seq_len, max_new_tokens + max(prompt_lens))
+
+# Создание матрицы: (batch_size × total_len), заполненной -1
+tokens = torch.full((len(prompt_tokens), total_len), -1, dtype=torch.long, device="cuda")
+
+# Копирование промтов
+for i, t in enumerate(prompt_tokens):
+    tokens[i, :len(t)] = torch.tensor(t, dtype=torch.long, device="cuda")
+
+# Маска промтов
+prompt_mask = tokens != -1
+```
+
+**Назначение:**
+- `-1` используется как padding (не влияет на генерацию)
+- `prompt_mask` отмечает, где находится оригинальный промт
+- Позволяет обрабатывать промты разной длины в одном batch
+
+#### 2. Автореgressивная генерация
+
+**Код:** `inference/generate.py:60-71`
+
+```python
+prev_pos = 0
+finished = torch.tensor([False] * len(prompt_tokens), device="cuda")
+
+for cur_pos in range(min(prompt_lens), total_len):
+    # Forward pass модели
+    logits = model.forward(tokens[:, prev_pos:cur_pos], prev_pos)
+
+    # Семплирование
+    if temperature > 0:
+        next_token = sample(logits, temperature)
+    else:
+        next_token = logits.argmax(dim=-1)
+
+    # Не перезаписываем промт
+    next_token = torch.where(prompt_mask[:, cur_pos], tokens[:, cur_pos], next_token)
+    tokens[:, cur_pos] = next_token
+
+    # Проверка EOS
+    finished |= torch.logical_and(~prompt_mask[:, cur_pos], next_token == eos_id)
+    prev_pos = cur_pos
+
+    if finished.all():
+        break
+```
+
+**Как работает автореgressия:**
+
+```
+Итерация 1 (cur_pos = len(prompt)):
+├── Вход в модель: весь промт
+├── Выход: логиты для первого токена ответа
+└── Генерация: token_1
+
+Итерация 2 (cur_pos = len(prompt) + 1):
+├── Вход в модель: новый токен (используется KV cache для промта)
+├── Выход: логиты для второго токена ответа
+└── Генерация: token_2
+
+Итерация 3 (cur_pos = len(prompt) + 2):
+├── Вход в модель: token_2 (KV cache для всего предыдущего)
+├── Выход: логиты для третьего токена ответа
+└── Генерация: token_3
+
+... продолжается до EOS или max_new_tokens
+```
+
+#### 3. Семплирование с temperature
+
+**Код:** `inference/generate.py:14-27`
+
+```python
+def sample(logits, temperature: float = 1.0):
+    logits = logits / max(temperature, 1e-5)  # Масштабирование
+    probs = torch.softmax(logits, dim=-1)     # Преобразование в вероятности
+    return probs.div_(torch.empty_like(probs).exponential_(1)).argmax(dim=-1)
+```
+
+**Влияние temperature:**
+
+```python
+# Оригинальные логиты: [2.0, 1.0, 0.5]
+
+# temperature = 0.2 (низкая случайность):
+logits / 0.2 = [10.0, 5.0, 2.5]
+softmax = [0.97, 0.03, 0.00]  # Почти детерминированно
+
+# temperature = 1.0 (стандартная случайность):
+logits / 1.0 = [2.0, 1.0, 0.5]
+softmax = [0.66, 0.24, 0.10]  # Сбалансированно
+
+# temperature = 2.0 (высокая случайность):
+logits / 2.0 = [1.0, 0.5, 0.25]
+softmax = [0.46, 0.31, 0.23]  # Более равномерно
+```
+
+#### 4. Model Forward Pass (Внутри Transformer)
+
+**Код:** `inference/model.py` (упрощенно)
+
+```python
+class Transformer:
+    def forward(self, tokens, prev_pos):
+        # Embedding
+        h = self.tok_embeddings(tokens)
+
+        # 61 Transformer слоёв
+        for layer in self.layers:
+            # Multi-head Latent Attention (MLA)
+            h = layer.attention(h, prev_pos)  # Использует KV cache
+
+            # Mixture of Experts (MoE)
+            h = layer.feed_forward_moe(h)     # 8 из 256 экспертов активны
+
+        # Output projection
+        logits = self.output(self.norm(h))[:, -1, :]  # Только последний токен
+
+        return logits  # shape: (batch_size, vocab_size)
+```
+
+**Оптимизации:**
+- **KV Cache**: сохраняет ключи и значения attention для уже обработанных токенов
+- **MoE Routing**: динамически выбирает 8 экспертов из 256 для каждого токена
+- **FP8 Quantization**: веса хранятся в FP8 для экономии памяти
+
+#### 5. Извлечение completion tokens
+
+**Код:** `inference/generate.py:72-78`
+
+```python
+completion_tokens = []
+for i, toks in enumerate(tokens.tolist()):
+    # Извлечение только сгенерированной части
+    toks = toks[prompt_lens[i]:prompt_lens[i]+max_new_tokens]
+
+    # Обрезка до EOS
+    if eos_id in toks:
+        toks = toks[:toks.index(eos_id)]
+
+    completion_tokens.append(toks)
+
+return completion_tokens
+```
+
+**Пример:**
+```python
+# tokens = [[1, 234, 567, 890, 123, 456, ...]]  # Весь sequence
+# prompt_lens[0] = 3  # Первые 3 токена - промт
+
+# Извлечение:
+completion = tokens[0][3:3+200]  # Только сгенерированные токены
+# → [890, 123, 456, ...]
+
+# Если есть EOS (например, токен 2):
+# [890, 123, 2, 789, 012, ...]
+#           ↑ EOS
+# Результат: [890, 123]  # Обрезано до EOS
+```
+
+### Возвращаемые данные
+
+Pipeline 4 возвращает в Pipeline 2 или 3:
+
+```python
+completion_tokens = [
+    [234, 567, 890, ...],  # Ответ для промта 1
+    [345, 678, 901, ...],  # Ответ для промта 2
+    ...
+]
+```
+
+Эти токены затем декодируются обратно в текст с помощью `tokenizer.decode()`.
+
+---
+
+## Заключение
+
+Система DeepSeek-V3 состоит из следующих взаимосвязанных пайплайнов:
+
+1. **Pipeline 1 (Инициализация)**: Загрузка модели, токенизатора, настройка distributed окружения
+2. **Pipeline 2 (Интерактивный режим)**: Диалог с сохранением истории, команды `/exit` и `/clear`
+3. **Pipeline 3 (Пакетная обработка)**: Независимая обработка множества промтов из файла
+4. **Pipeline 4 (Генерация токенов)**: Автореgressивная генерация с использованием Transformer модели
+
+**Ключевые моменты:**
+
+- **Промты форматируются** через `tokenizer.apply_chat_template()`, который добавляет системные инструкции
+- **История диалога** поддерживается только в интерактивном режиме (Pipeline 2)
+- **Генерация токенов** происходит автореgressивно: один токен за раз, используя предыдущие токены как контекст
+- **Temperature** контролирует случайность: 0.0 = детерминированно, >1.0 = более творчески
+- **Distributed processing** позволяет запускать модель на множестве GPU/машин
+
+Все промты в конечном итоге проходят через Pipeline 4, который является ядром системы генерации.
