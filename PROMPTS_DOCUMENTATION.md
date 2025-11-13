@@ -95,3 +95,104 @@ messages = [
 ```
 
 ---
+
+## Система Chat Template
+
+### Что такое Chat Template?
+
+Chat Template - это механизм токенизатора, который преобразует структурированные сообщения в формат, понятный модели. Это ключевая часть системы промтов DeepSeek-V3.
+
+### Метод apply_chat_template
+
+**Назначение:** Преобразует список сообщений в последовательность токенов, добавляя необходимые системные промты и форматирование.
+
+**Сигнатура:**
+```python
+tokenizer.apply_chat_template(
+    messages: List[Dict[str, str]],
+    add_generation_prompt: bool = True
+) -> List[int]
+```
+
+**Параметры:**
+- `messages` - список словарей с сообщениями в формате `{"role": "...", "content": "..."}`
+- `add_generation_prompt` - добавляет ли специальный промт для начала генерации ответа
+
+**Возвращает:** Список токенов (token IDs), готовых для подачи в модель.
+
+### Использование в интерактивном режиме
+
+**Код:** `inference/generate.py:140`
+
+```python
+prompt_tokens = tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+```
+
+**Назначение:**
+- Применяется к полной истории диалога
+- Добавляет специальный промт для генерации следующего ответа модели
+- Сохраняет контекст всех предыдущих сообщений
+
+**Пример использования:**
+```python
+# История диалога
+messages = [
+    {"role": "user", "content": "Привет!"},
+    {"role": "assistant", "content": "Здравствуйте!"},
+    {"role": "user", "content": "Как твои дела?"}
+]
+
+# Преобразование в токены
+prompt_tokens = tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+# Результат: [1234, 5678, 9012, ...] - последовательность токенов
+```
+
+### Использование в пакетном режиме
+
+**Код:** `inference/generate.py:149`
+
+```python
+prompt_tokens = [
+    tokenizer.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True)
+    for prompt in prompts
+]
+```
+
+**Назначение:**
+- Обрабатывает множество независимых запросов
+- Каждый запрос представляет собой один вопрос без истории диалога
+- Оптимизировано для batch-обработки
+
+**Пример использования:**
+```python
+# Список промтов для обработки
+prompts = [
+    "Что такое Python?",
+    "Объясни квантовую физику",
+    "Напиши функцию сортировки"
+]
+
+# Преобразование каждого в токены
+prompt_tokens = [
+    tokenizer.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True)
+    for prompt in prompts
+]
+```
+
+### Где определяется Chat Template?
+
+**Важно:** Сам шаблон форматирования (как именно структурируются сообщения, какие системные промты добавляются) определяется в файлах токенизатора, которые загружаются из Hugging Face:
+
+**Код:** `inference/generate.py:117`
+
+```python
+tokenizer = AutoTokenizer.from_pretrained(ckpt_path)
+```
+
+**Что загружается:**
+- `tokenizer_config.json` - конфигурация токенизатора, включая chat_template
+- `tokenizer.json` - правила токенизации
+- Специальные токены для начала/конца сообщений
+- Системные промты и инструкции
+
+---
