@@ -196,3 +196,188 @@ tokenizer = AutoTokenizer.from_pretrained(ckpt_path)
 - Системные промты и инструкции
 
 ---
+
+## Параметры генерации
+
+Параметры генерации контролируют, как модель создает ответы на промты. Эти параметры не являются частью самих промтов, но критически важны для поведения модели.
+
+### 1. temperature (Температура)
+
+**Назначение:** Контролирует случайность и креативность генерации.
+
+**Тип:** `float`
+
+**Диапазон:** `0.0` - `∞` (практически 0.0 - 2.0)
+
+**Использование в коде:** `inference/generate.py:36, 62-64`
+
+```python
+def generate(
+    model: Transformer,
+    prompt_tokens: List[List[int]],
+    max_new_tokens: int,
+    eos_id: int,
+    temperature: float = 1.0  # Параметр по умолчанию
+) -> List[List[int]]:
+    # ...
+    if temperature > 0:
+        next_token = sample(logits, temperature)
+    else:
+        next_token = logits.argmax(dim=-1)  # Жадный выбор
+```
+
+**Функция семплирования:** `inference/generate.py:14-27`
+
+```python
+def sample(logits, temperature: float = 1.0):
+    """
+    Samples a token from the logits using temperature scaling.
+    """
+    logits = logits / max(temperature, 1e-5)  # Масштабирование логитов
+    probs = torch.softmax(logits, dim=-1)     # Преобразование в вероятности
+    return probs.div_(torch.empty_like(probs).exponential_(1)).argmax(dim=-1)
+```
+
+**Влияние на генерацию:**
+
+- **temperature = 0.0**: Детерминированная генерация (всегда выбирается наиболее вероятный токен)
+  - Подходит для: фактических ответов, кода, математики
+  - Пример: "2 + 2 = 4" (всегда одинаковый ответ)
+
+- **temperature = 0.2** (значение по умолчанию в CLI): Низкая случайность
+  - Подходит для: точных ответов с минимальной вариативностью
+  - Пример использования в README
+
+- **temperature = 0.7**: Средняя случайность
+  - Подходит для: сбалансированных диалогов
+  - Пример в README для интерактивного режима
+
+- **temperature = 1.0**: Стандартная случайность
+  - Подходит для: общих задач
+
+- **temperature > 1.0**: Высокая случайность
+  - Подходит для: творческих задач, генерации идей
+  - Внимание: может снижать связность текста
+
+**Примеры командной строки:**
+
+```bash
+# Низкая температура для точных ответов
+torchrun ... generate.py ... --temperature 0.2
+
+# Средняя температура для диалога
+torchrun ... generate.py ... --temperature 0.7
+
+# Детерминированная генерация
+torchrun ... generate.py ... --temperature 0.0
+```
+
+### 2. max_new_tokens (Максимум новых токенов)
+
+**Назначение:** Ограничивает длину генерируемого ответа.
+
+**Тип:** `int`
+
+**Диапазон:** `1` - `model.max_seq_len - prompt_length`
+
+**Использование в коде:** `inference/generate.py:34, 53`
+
+```python
+def generate(
+    model: Transformer,
+    prompt_tokens: List[List[int]],
+    max_new_tokens: int,  # Максимум токенов для генерации
+    eos_id: int,
+    temperature: float = 1.0
+) -> List[List[int]]:
+    prompt_lens = [len(t) for t in prompt_tokens]
+    total_len = min(model.max_seq_len, max_new_tokens + max(prompt_lens))
+```
+
+**Влияние на генерацию:**
+
+- **Короткие значения (10-50)**: Краткие ответы
+  - Подходит для: коротких вопросов, простых ответов
+  - Пример: "Столица Франции - Париж."
+
+- **Средние значения (100-200)**: Стандартные ответы (значение по умолчанию)
+  - Подходит для: большинства задач
+  - Пример: параграф текста
+
+- **Длинные значения (500-2000)**: Развернутые ответы
+  - Подходит для: эссе, длинного кода, детальных объяснений
+
+**Важно:**
+- Генерация может остановиться раньше, если модель создаст токен конца последовательности (`eos_token`)
+- Ограничивается `model.max_seq_len` (максимальная длина контекста модели - 128K токенов)
+
+**Код обработки:** `inference/generate.py:68-77`
+
+```python
+# Остановка при достижении EOS токена
+finished |= torch.logical_and(~prompt_mask[:, cur_pos], next_token == eos_id)
+prev_pos = cur_pos
+if finished.all():
+    break
+
+# Обрезка результата до max_new_tokens
+completion_tokens = []
+for i, toks in enumerate(tokens.tolist()):
+    toks = toks[prompt_lens[i]:prompt_lens[i]+max_new_tokens]
+    if eos_id in toks:
+        toks = toks[:toks.index(eos_id)]  # Обрезка до EOS
+    completion_tokens.append(toks)
+```
+
+**Примеры командной строки:**
+
+```bash
+# Короткие ответы
+torchrun ... generate.py ... --max-new-tokens 50
+
+# Стандартные ответы (по умолчанию)
+torchrun ... generate.py ... --max-new-tokens 200
+
+# Длинные ответы
+torchrun ... generate.py ... --max-new-tokens 1000
+```
+
+### 3. eos_token_id (End of Sequence Token)
+
+**Назначение:** Специальный токен, обозначающий конец генерации.
+
+**Тип:** `int`
+
+**Использование в коде:** `inference/generate.py:141, 150`
+
+```python
+# Получение EOS токена из токенизатора
+completion_tokens = generate(
+    model,
+    [prompt_tokens],
+    max_new_tokens,
+    tokenizer.eos_token_id,  # EOS токен из токенизатора
+    temperature
+)
+```
+
+**Влияние на генерацию:**
+- Когда модель генерирует этот токен, генерация немедленно останавливается
+- Позволяет модели самой решать, когда ответ завершен
+- Работает независимо от `max_new_tokens`
+
+### Значения по умолчанию
+
+**Определены в:** `inference/generate.py:176-182`
+
+```python
+parser = ArgumentParser()
+parser.add_argument("--max-new-tokens", type=int, default=200)
+parser.add_argument("--temperature", type=float, default=0.2)
+```
+
+**Значения по умолчанию:**
+- `max_new_tokens`: **200**
+- `temperature`: **0.2**
+
+---
