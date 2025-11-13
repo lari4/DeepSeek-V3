@@ -266,3 +266,354 @@ load_model(model, os.path.join(ckpt_path, f"model{rank}-mp{world_size}.safetenso
 5. **world_size, rank** - параметры распределенной системы
 
 ---
+
+## Pipeline 2: Интерактивный режим диалога
+
+**Назначение:** Обеспечивает диалоговое взаимодействие с пользователем с сохранением контекста.
+
+**Входные данные:** Готовая система из Pipeline 1
+
+**Выходные данные:** Интерактивная сессия с ответами модели
+
+**Код:** `inference/generate.py:121-144`
+
+### ASCII схема пайплайна
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                 INTERACTIVE CHAT MODE PIPELINE                  │
+└─────────────────────────────────────────────────────────────────┘
+
+Вход: Инициализированная система (из Pipeline 1)
+  ├── model: Готовая модель
+  ├── tokenizer: Токенизатор с chat_template
+  ├── max_new_tokens: 200
+  ├── temperature: 0.7
+  └── eos_token_id: <ID токена конца последовательности>
+
+   ↓
+
+[1] Инициализация истории диалога
+   └── messages = []  # Пустой список сообщений
+
+   ↓
+
+[2] Начало бесконечного цикла (while True)
+   │
+   ↓
+
+[3] Получение ввода пользователя
+   │
+   ├─── Single-node режим (world_size == 1):
+   │    └── prompt = input(">>> ")
+   │
+   └─── Multi-node режим (world_size > 1):
+        ├── if rank == 0:
+        │   ├── prompt = input(">>> ")
+        │   └── dist.broadcast_object_list([prompt], 0)  # Отправка всем
+        └── else:
+            ├── objects = [None]
+            ├── dist.broadcast_object_list(objects, 0)   # Получение
+            └── prompt = objects[0]
+
+   ↓
+
+[4] Обработка специальных команд
+   │
+   ├─── if prompt == "/exit":
+   │    └── break  →  [Выход из цикла] → Завершение
+   │
+   ├─── elif prompt == "/clear":
+   │    ├── messages.clear()  # Очистка истории
+   │    └── continue  →  [Вернуться к шагу 2]
+   │
+   └─── else: обычный промт
+        └── [Продолжить к шагу 5]
+
+   ↓
+
+[5] Добавление сообщения пользователя в историю
+   ├── messages.append({
+   │       "role": "user",
+   │       "content": prompt
+   │   })
+   │
+   └── messages = [
+       {"role": "user", "content": "Привет!"},
+       {"role": "assistant", "content": "Здравствуйте!"},
+       {"role": "user", "content": prompt}  ← новое сообщение
+   ]
+
+   ↓
+
+[6] Применение Chat Template
+   ├── tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+   │
+   └── Внутри токенизатора:
+       ├── Форматирование всей истории диалога
+       ├── Добавление системных промтов (из chat_template)
+       ├── Добавление специальных токенов (BOS, разделители и т.д.)
+       └── Преобразование в последовательность token IDs
+
+   ↓
+
+[7] Вызов Pipeline 4 (Token Generation)
+   ├── generate(
+   │       model,
+   │       [prompt_tokens],      ← токенизированная история
+   │       max_new_tokens,       ← макс. длина ответа
+   │       tokenizer.eos_token_id,  ← токен окончания
+   │       temperature          ← параметр семплирования
+   │   )
+   │
+   └── completion_tokens = [1234, 5678, 9012, ...]  ← сгенерированные токены
+
+   ↓
+
+[8] Декодирование токенов в текст
+   ├── tokenizer.decode(completion_tokens[0], skip_special_tokens=True)
+   │
+   └── completion = "Ваш ответ от модели здесь..."
+
+   ↓
+
+[9] Вывод ответа пользователю
+   └── print(completion)
+
+   ↓
+
+[10] Сохранение ответа в историю
+   ├── messages.append({
+   │       "role": "assistant",
+   │       "content": completion
+   │   })
+   │
+   └── messages = [
+       {"role": "user", "content": "Привет!"},
+       {"role": "assistant", "content": "Здравствуйте!"},
+       {"role": "user", "content": prompt},
+       {"role": "assistant", "content": completion}  ← новый ответ
+   ]
+
+   ↓
+
+[11] Возврат к началу цикла
+   └── → [Вернуться к шагу 2]
+
+──────────────────────────────────────────────────────────────────
+
+Цикл продолжается до команды /exit
+```
+
+### Детальное описание шагов
+
+#### Шаг 1: Инициализация истории
+
+**Код:** `inference/generate.py:122`
+
+```python
+messages = []
+```
+
+**Назначение:**
+- Создание пустого массива для хранения всей истории диалога
+- Каждый элемент - словарь `{"role": "user/assistant", "content": "текст"}`
+
+#### Шаг 3: Получение ввода с синхронизацией
+
+**Код (single-node):** `inference/generate.py:124-125`
+
+```python
+if world_size == 1:
+    prompt = input(">>> ")
+```
+
+**Код (multi-node):** `inference/generate.py:126-133`
+
+```python
+elif rank == 0:
+    prompt = input(">>> ")
+    objects = [prompt]
+    dist.broadcast_object_list(objects, 0)  # Отправка другим процессам
+else:
+    objects = [None]
+    dist.broadcast_object_list(objects, 0)  # Получение от rank 0
+    prompt = objects[0]
+```
+
+**Назначение:**
+- В multi-node режиме только процесс с rank=0 читает ввод
+- Ввод затем синхронизируется со всеми другими процессами
+- Гарантирует, что все процессы обрабатывают один и тот же промт
+
+#### Шаг 4: Обработка команд
+
+**Команда /exit** - `inference/generate.py:134-135`
+
+```python
+if prompt == "/exit":
+    break  # Выход из цикла, завершение программы
+```
+
+**Команда /clear** - `inference/generate.py:136-138`
+
+```python
+elif prompt == "/clear":
+    messages.clear()  # Удаление всей истории
+    continue          # Возврат к началу цикла
+```
+
+**Влияние на промты:**
+- `/clear` полностью сбрасывает контекст диалога
+- Следующий запрос будет обработан как новая сессия без истории
+
+#### Шаг 5: Добавление в историю
+
+**Код:** `inference/generate.py:139`
+
+```python
+messages.append({"role": "user", "content": prompt})
+```
+
+**Пример состояния messages:**
+
+```python
+# После 2 обменов:
+messages = [
+    {"role": "user", "content": "Что такое Python?"},
+    {"role": "assistant", "content": "Python - это язык программирования..."},
+    {"role": "user", "content": "А Django?"},  # ← Новый запрос
+]
+```
+
+#### Шаг 6: Применение Chat Template (КЛЮЧЕВОЙ ЭТАП!)
+
+**Код:** `inference/generate.py:140`
+
+```python
+prompt_tokens = tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+```
+
+**Что происходит внутри:**
+
+1. **Форматирование истории** - все сообщения объединяются по шаблону
+2. **Добавление системных промтов** - из `tokenizer_config.json`
+3. **Вставка специальных токенов** - BOS, разделители ролей и т.д.
+4. **Добавление generation prompt** - специальный промт для начала генерации ответа
+
+**Концептуальный пример (упрощенно):**
+
+```
+Вход: messages = [
+    {"role": "user", "content": "Привет"},
+    {"role": "assistant", "content": "Здравствуйте!"},
+    {"role": "user", "content": "Как дела?"}
+]
+
+↓ apply_chat_template ↓
+
+Форматированный промт (концептуально):
+<BOS>
+<System>Ты полезный AI-ассистент DeepSeek-V3.</System>
+<User>Привет</User>
+<Assistant>Здравствуйте!</Assistant>
+<User>Как дела?</User>
+<Assistant>  ← начало генерации здесь
+
+↓ токенизация ↓
+
+prompt_tokens = [1, 234, 5678, 910, 1234, ...]
+```
+
+**Важно:** Фактический формат определяется в `chat_template` токенизатора!
+
+#### Шаг 7: Генерация ответа
+
+**Код:** `inference/generate.py:141`
+
+```python
+completion_tokens = generate(
+    model,
+    [prompt_tokens],           # История + форматирование
+    max_new_tokens,            # Лимит длины (напр., 200)
+    tokenizer.eos_token_id,    # Токен остановки
+    temperature                # Контроль случайности (напр., 0.7)
+)
+```
+
+**Вызывает:** Pipeline 4 (Token Generation) - см. следующий раздел
+
+**Результат:** `completion_tokens` - список сгенерированных token IDs
+
+#### Шаг 8-9: Декодирование и вывод
+
+**Код:** `inference/generate.py:142-143`
+
+```python
+completion = tokenizer.decode(completion_tokens[0], skip_special_tokens=True)
+print(completion)
+```
+
+**Назначение:**
+- Преобразование token IDs обратно в читаемый текст
+- `skip_special_tokens=True` удаляет служебные токены из вывода
+- Вывод только на процессе rank=0 (другие процессы имеют подавленный print)
+
+#### Шаг 10: Сохранение ответа
+
+**Код:** `inference/generate.py:144`
+
+```python
+messages.append({"role": "assistant", "content": completion})
+```
+
+**Назначение:**
+- Добавление ответа модели в историю
+- Следующий запрос пользователя будет иметь доступ к этому контексту
+
+### Передача данных между запросами
+
+**В пределах одной сессии:**
+
+```python
+Запрос 1:
+  ├── User: "Привет"
+  ├── messages = [{"role": "user", "content": "Привет"}]
+  ├── → генерация → "Здравствуйте!"
+  └── messages = [..., {"role": "assistant", "content": "Здравствуйте!"}]
+
+Запрос 2 (ИСПОЛЬЗУЕТ КОНТЕКСТ ИЗ ЗАПРОСА 1!):
+  ├── User: "Как дела?"
+  ├── messages = [
+  │       {"role": "user", "content": "Привет"},
+  │       {"role": "assistant", "content": "Здравствуйте!"},
+  │       {"role": "user", "content": "Как дела?"}  ← новое
+  │   ]
+  ├── → вся история передается в chat_template
+  ├── → генерация с учетом предыдущего контекста
+  └── → "У меня все хорошо! Чем могу помочь?"
+```
+
+**После команды /clear:**
+
+```python
+messages.clear()  # Полная очистка
+
+Запрос 3 (БЕЗ КОНТЕКСТА):
+  ├── User: "Расскажи о Python"
+  ├── messages = [{"role": "user", "content": "Расскажи о Python"}]
+  └── → генерация БЕЗ учета предыдущих сообщений
+```
+
+### Особенности распределенной обработки
+
+**Синхронизация:**
+- Промт синхронизируется между всеми процессами
+- Каждый процесс обрабатывает свою часть модели (model parallelism)
+- Только rank=0 выводит результат
+
+**Преимущества:**
+- Возможность запуска модели на нескольких машинах
+- Эффективное использование памяти GPU
+
+---
